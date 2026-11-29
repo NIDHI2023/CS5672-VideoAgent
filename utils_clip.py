@@ -1,15 +1,12 @@
-import pickle
-from typing import List
-
 import numpy as np
-
+from pathlib import Path
 import os
 import pickle
 from typing import List
 
-import numpy as np
-
 from clip_text_encoder import CLIPTextEncoder
+import torch
+import torch.nn.functional as F
 
 
 ORIGINAL_CACHE_PATH = "cache_clip.pkl"
