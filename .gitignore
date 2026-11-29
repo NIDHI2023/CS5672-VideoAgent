@@ -1,4 +1,8 @@
 *.log
 # *.json
 *.pyc
-data/AGQA*
+data/AGQA_balanced/caption_checkpoints
+data/AGQA_balanced/test_balanced.txt
+data/AGQA_balanced/agqa_1000_questions.json
+charades_*/
+.cache
