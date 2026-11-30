@@ -7,7 +7,7 @@ Expected inputs under data/ (override paths via main() arguments):
   agqa_1000_video_ids.txt        optional allowlist (one video ID per line)
 
 For full retrieval, call utils_clip_agqa.configure_clip(clip_model, tokenizer)
-from Colab before main(). For uniform_only=True, no CLIP is required.
+from Colab before main(). Both confidence-guided and forced modes use CLIP.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ if not LOGGER.handlers:
 LOGGER.setLevel(logging.INFO)
 
 DEFAULT_DATA_DIR = Path(os.getenv("AGQA_DATA_DIR", "data"))
-DEFAULT_MODEL_ID = os.getenv("QWEN_MODEL", "Qwen/Qwen2.5-3B-Instruct")
+DEFAULT_MODEL_ID = os.getenv("QWEN_MODEL", "/pscratch/sd/n/ns848/CS5672-VideoAgent/models/Qwen2.5-3B-Instruct")
 MAX_NEW_TOKENS = int(os.getenv("QWEN_MAX_NEW_TOKENS", "256"))
 
 _llm = None
@@ -109,11 +109,7 @@ def get_llm_response(system_prompt, prompt, json_format=True, model=DEFAULT_MODE
                 return_tensors="pt",
                 return_dict=True,
             )
-
-            encoded = {
-                key: value.to(_llm.device)
-                for key, value in encoded.items()
-            }
+            encoded = {key: value.to(_llm.device) for key, value in encoded.items()}
             try:
                 with torch.inference_mode():
                     generated = _llm.generate(
@@ -122,8 +118,10 @@ def get_llm_response(system_prompt, prompt, json_format=True, model=DEFAULT_MODE
                         do_sample=False,
                         pad_token_id=_tokenizer.eos_token_id,
                     )
-                input_length = encoded["input_ids"].shape[-1]
-                response = _tokenizer.decode(generated[0, input_length:], skip_special_tokens=True).strip()
+                response = _tokenizer.decode(
+                    generated[0, encoded["input_ids"].shape[-1]:],
+                    skip_special_tokens=True,
+                ).strip()
                 if not response:
                     raise ValueError("Empty Qwen response")
                 if json_format:
@@ -175,9 +173,7 @@ Given the following descriptions of {source} frames:
 Answer the question using the provided visual evidence.
 Question: {question}
 
-Answer with the shortest accurate word or short phrase, without explanations. 
-For questions asking you to choose between two alternatives, select one of the alternatives stated in the question. 
-For yes/no questions, answer exactly yes or no.
+Answer with the shortest accurate word or short phrase, without explanations.
 If information is insufficient, make your best evidence-supported prediction.
 Return valid JSON: {{"final_answer": "short answer"}}"""
 
@@ -280,38 +276,55 @@ def retrieve_more_frames(question, video_id, caps, sample_idx):
     return sorted(set(sample_idx).union(new_indices))
 
 
-def run_one_question(question_id, ann, caps, uniform_only=False):
+def run_one_question(question_id, ann, caps, forced_retrieval=False):
+    """Answer a question with confidence-guided or forced retrieval (max 2 rounds)."""
     video_id = str(ann["video_id"])
     question = str(ann["question"])
     label = str(ann["answer"])
     if not isinstance(caps, list) or not caps:
         raise ValueError(f"Missing caption list for {video_id}")
+
     n = len(caps)
     sample_idx = sorted(set(np.linspace(1, n, num=min(5, n), dtype=int).tolist()))
+    initial_frame_count = len(sample_idx)
     previous_prompt, answer_text = ask_gpt_caption(question, read_caption(caps, sample_idx), n)
     prediction = parse_text_find_answer(answer_text)
-    rounds = 0
-    confidence = None
 
-    if not uniform_only:
-        confidence = parse_text_find_confidence(self_eval(previous_prompt, answer_text))
-        for _ in range(2):
-            if confidence >= 3 or not get_retrieval_segments(sample_idx):
-                break
-            expanded = retrieve_more_frames(question, video_id, caps, sample_idx)
-            if expanded == sample_idx:
-                break
-            sample_idx = expanded
-            rounds += 1
-            observed = read_caption(caps, sample_idx)
-            if rounds == 2:
-                answer_text = generate_final_answer(question, observed, n)
-            else:
-                previous_prompt, answer_text = ask_gpt_caption_step(question, observed, n)
-            prediction = parse_text_find_answer(answer_text)
-            if rounds == 1:
-                confidence = parse_text_find_confidence(self_eval(previous_prompt, answer_text))
+    # Keep self-evaluation in BOTH modes, so we can measure calibration and
+    # compare forced retrieval against the confidence-guided decision.
+    initial_confidence = parse_text_find_confidence(self_eval(previous_prompt, answer_text))
+    confidence = initial_confidence
+    retrieval_attempts = 0  # Calls to the frame retrieval procedure, including unsuccessful ones
+    rounds = 0              # Successful rounds that actually added new frames
 
+    for round_index in range(2):
+        if not get_retrieval_segments(sample_idx):
+            break
+        if not forced_retrieval and confidence >= 3:
+            break
+
+        retrieval_attempts += 1
+        expanded = retrieve_more_frames(question, video_id, caps, sample_idx)
+        if expanded == sample_idx:
+            LOGGER.info("No additional frames retrieved for question %s", question_id)
+            break
+
+        sample_idx = expanded
+        rounds += 1
+        observed = read_caption(caps, sample_idx)
+
+        if round_index == 1:
+            answer_text = generate_final_answer(question, observed, n)
+        else:
+            previous_prompt, answer_text = ask_gpt_caption_step(question, observed, n)
+        prediction = parse_text_find_answer(answer_text)
+
+        # Reevaluate after the first successful retrieval round in either mode.
+        # Forced mode records confidence but never uses it as a stopping condition.
+        if round_index == 0:
+            confidence = parse_text_find_confidence(self_eval(previous_prompt, answer_text))
+
+    additional_frames = len(sample_idx) - initial_frame_count
     return {
         "question_id": str(question_id),
         "video_id": video_id,
@@ -320,9 +333,16 @@ def run_one_question(question_id, ann, caps, uniform_only=False):
         "label": label,
         "corr": evaluate(label, prediction),
         "count_frame": len(sample_idx),
+        "initial_frame_count": initial_frame_count,
+        "additional_frames": additional_frames,
+        "retrieval_attempted": retrieval_attempts > 0,
+        "retrieval_successful": additional_frames > 0,
+        "retrieval_attempts": retrieval_attempts,
         "sample_idx": sample_idx,
         "retrieval_rounds": rounds,
+        "initial_confidence": initial_confidence,
         "confidence": confidence,
+        "retrieval_mode": "forced" if forced_retrieval else "adaptive",
         "steps": ann.get("steps"),
         "semantic": ann.get("semantic"),
         "structural": ann.get("structural"),
@@ -354,10 +374,10 @@ def main(
     output_path=DEFAULT_DATA_DIR / "agqa_qwen_predictions.json",
     video_ids_path=None,
     limit=None,
-    uniform_only=False,
+    forced_retrieval=False,
     retry_errors=True,
 ):
-    """Run on open-answer AGQA questions with available captions.
+    """Run AGQA questions with available captions and either retrieval strategy.
 
     video_ids_path can point to agqa_1000_video_ids.txt, for example.
     limit bounds number of selected questions, not number of videos.
@@ -372,7 +392,6 @@ def main(
     selected = [
         (str(qid), ann) for qid, ann in annotations.items()
         if isinstance(ann, dict)
-        and ann.get("ans_type") == "open"
         and str(ann.get("video_id")) in captions
         and (allowed_ids is None or str(ann.get("video_id")) in allowed_ids)
     ]
@@ -386,18 +405,22 @@ def main(
     else:
         results = {}
 
-    LOGGER.info("Selected %d open-answer questions from %d unique videos", len(selected), len({ann['video_id'] for _, ann in selected}))
-    LOGGER.info("Mode: %s", "uniform-only" if uniform_only else "adaptive retrieval")
+    LOGGER.info("Selected %d questions from %d unique videos", len(selected), len({ann['video_id'] for _, ann in selected}))
+    mode = "forced" if forced_retrieval else "adaptive"
+    LOGGER.info("Mode: %s retrieval", mode)
     for i, (qid, ann) in enumerate(selected, 1):
-        if qid in results and ("corr" in results[qid] or not retry_errors):
-            continue
+        # Never reuse predictions generated under the other retrieval setting.
+        # Old results without a retrieval_mode marker are recomputed.
+        if qid in results and results[qid].get("retrieval_mode") == mode:
+            if "corr" in results[qid] or not retry_errors:
+                continue
         vid = str(ann["video_id"])
         try:
-            result = run_one_question(qid, ann, captions[vid], uniform_only=uniform_only)
+            result = run_one_question(qid, ann, captions[vid], forced_retrieval=forced_retrieval)
             LOGGER.info("[%d/%d] %s: prediction=%r, label=%r, frames=%d", i, len(selected), qid, result["answer"], result["label"], result["count_frame"])
         except Exception as exc:
             LOGGER.exception("Question %s failed", qid)
-            result = {"question_id": qid, "video_id": vid, "error": str(exc), "label": ann.get("answer")}
+            result = {"question_id": qid, "video_id": vid, "error": str(exc), "label": ann.get("answer"), "retrieval_mode": mode}
         results[qid] = result
         temporary = output_path.with_suffix(output_path.suffix + ".tmp")
         temporary.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -409,6 +432,26 @@ def main(
     accuracy = (sum(r["corr"] for r in successes) / len(successes)) if successes else float("nan")
     LOGGER.info("Saved %d/%d selected predictions (%d successful, %d errors)", total, len(selected), len(successes), total-len(successes))
     LOGGER.info("Accuracy on successfully evaluated questions: %.3f", accuracy)
+    if successes:
+        attempted = sum(bool(r.get("retrieval_attempted", False)) for r in successes)
+        retrieved = sum(bool(r.get("retrieval_successful", False)) for r in successes)
+        new_frames = sum(int(r.get("additional_frames", 0)) for r in successes)
+        attempts = sum(int(r.get("retrieval_attempts", 0)) for r in successes)
+        LOGGER.info(
+            "Retrieval attempted: %d/%d questions (%.1f%%)",
+            attempted, len(successes), 100 * attempted / len(successes),
+        )
+        LOGGER.info(
+            "Retrieved additional frames: %d/%d questions (%.1f%%)",
+            retrieved, len(successes), 100 * retrieved / len(successes),
+        )
+        LOGGER.info(
+            "Mean additional frames/question: %.2f | mean frames/question: %.2f | "
+            "retrieval attempts: %d",
+            new_frames / len(successes),
+            sum(r["count_frame"] for r in successes) / len(successes),
+            attempts,
+        )
     return results
 
 
