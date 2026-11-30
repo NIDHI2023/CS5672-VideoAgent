@@ -102,18 +102,28 @@ def get_llm_response(system_prompt, prompt, json_format=True, model=DEFAULT_MODE
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ]
-            ids = _tokenizer.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True, return_tensors="pt"
-            ).to(_llm.device)
+            encoded = _tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_tensors="pt",
+                return_dict=True,
+            )
+
+            encoded = {
+                key: value.to(_llm.device)
+                for key, value in encoded.items()
+            }
             try:
                 with torch.inference_mode():
                     generated = _llm.generate(
-                        input_ids=ids,
+                        **encoded,
                         max_new_tokens=MAX_NEW_TOKENS,
                         do_sample=False,
                         pad_token_id=_tokenizer.eos_token_id,
                     )
-                response = _tokenizer.decode(generated[0, ids.shape[-1]:], skip_special_tokens=True).strip()
+                input_length = encoded["input_ids"].shape[-1]
+                response = _tokenizer.decode(generated[0, input_length:], skip_special_tokens=True).strip()
                 if not response:
                     raise ValueError("Empty Qwen response")
                 if json_format:
@@ -165,7 +175,9 @@ Given the following descriptions of {source} frames:
 Answer the question using the provided visual evidence.
 Question: {question}
 
-Answer with the shortest accurate word or short phrase, without explanations.
+Answer with the shortest accurate word or short phrase, without explanations. 
+For questions asking you to choose between two alternatives, select one of the alternatives stated in the question. 
+For yes/no questions, answer exactly yes or no.
 If information is insufficient, make your best evidence-supported prediction.
 Return valid JSON: {{"final_answer": "short answer"}}"""
 
