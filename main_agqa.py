@@ -490,17 +490,35 @@ def main(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     logs = json.loads(output_path.read_text()) if output_path.exists() else {}
+    completed_qids = [
+        qid for qid in qids
+        if qid in logs and "corr" in logs[qid]
+    ]
+
+    failed_qids = [
+        qid for qid in qids
+        if qid in logs and "error" in logs[qid]
+        and "corr" not in logs[qid]
+    ]
+
+    remaining = len(qids) - len(completed_qids)
+
+    print(f"Total questions: {len(qids)}")
+    print(f"Already completed: {len(completed_qids)}")
+    print(f"Previous errors: {len(failed_qids)}")
+    print(f"Remaining: {remaining}")
     mode = "forced" if forced_retrieval else "adaptive"
     print(f"Selected {len(qids)} questions from {len(set(anns[q]['video_id'] for q in qids))} unique videos")
     print(f"Mode: {mode}")
 
     for i, qid in enumerate(qids, start=1):
-        if qid in logs:
-            old = logs[qid]
-            if (old.get("implementation") == IMPLEMENTATION
-                    and old.get("retrieval_mode") == mode
-                    and ("corr" in old or not retry_errors)):
-                continue
+        # Skip questions that have already been successfully evaluated
+        if qid in logs and "corr" in logs[qid]:
+            continue
+
+        # Optionally skip previously failed questions too
+        if qid in logs and not retry_errors:
+            continue
         ann = anns[qid]
         video_id = str(ann["video_id"])
         try:
